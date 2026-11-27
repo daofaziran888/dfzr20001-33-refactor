@@ -9,6 +9,14 @@ export interface TraceNode {
   data: Record<string, string | number>
 }
 
+export interface FrozenNode {
+  module: string
+  entry_id: number
+  reason: string | null
+  reason_unavailable: boolean
+  version: number
+}
+
 export interface TraceChain {
   batch_no: string
   chain: TraceNode[]
@@ -16,6 +24,7 @@ export interface TraceChain {
   chain_length: number
   complete: boolean
   frozen_count: number
+  frozen_nodes?: FrozenNode[]
 }
 
 export interface GateDetail {

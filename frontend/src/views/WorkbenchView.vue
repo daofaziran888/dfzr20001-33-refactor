@@ -51,6 +51,10 @@
             <span>ID:{{ node.entry_id }}</span>
             <span class="node-status-tag" :class="node.status">{{ node.status }}</span>
           </div>
+          <div v-if="node.frozen" class="node-freeze-reason">
+            <template v-if="node.reason_unavailable">冻结（原因暂不可用）</template>
+            <template v-else>冻结：{{ node.reason }}</template>
+          </div>
           <div v-if="node.data" class="node-meta">
             <span v-if="node.data['鲜叶重量'] || node.data['投入重量']">
               重量: {{ node.data['鲜叶重量'] || node.data['投入重量'] }}kg
@@ -60,6 +64,47 @@
           <div v-if="idx < traceChain.length - 1" class="trace-arrow">→</div>
         </div>
       </div>
+    </div>
+
+    <!-- 发运核对与失败回执面板（仅发运交接模块） -->
+    <div v-if="meta.key === 'shipment'" class="receipt-panel">
+      <div class="receipt-head">
+        <h4>发运核对与失败回执</h4>
+        <button class="btn ghost" type="button" @click="loadReceipts">刷新回执</button>
+      </div>
+      <div v-if="receiptError" class="error-text">{{ receiptError }}</div>
+      <table v-if="receipts.length" class="data-table receipt-table">
+        <thead>
+          <tr>
+            <th>回执</th><th>发运单</th><th>批次</th><th>状态</th><th>旧拒绝原因</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="receipt in receipts" :key="receipt.id" :data-status="receipt.status">
+            <td>#{{ receipt.id }}</td>
+            <td>{{ receipt.shipment_id }}</td>
+            <td>{{ receipt.batch_no || '—' }}</td>
+            <td>{{ receipt.status }}</td>
+            <td class="reject-cell">{{ receipt.reject_reason }}</td>
+            <td class="row-actions">
+              <button
+                v-if="receipt.status === '待续办'"
+                class="link" type="button"
+                :data-testid="`receipt-resume-${receipt.id}`"
+                @click="resumeReceipt(receipt.id)"
+              >继续核对</button>
+              <button
+                v-if="receipt.status === '待续办'"
+                class="link danger-link" type="button"
+                :data-testid="`receipt-withdraw-${receipt.id}`"
+                @click="withdrawReceipt(receipt.id)"
+              >撤下</button>
+              <span v-else class="receipt-static">仅可查旧拒绝</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="receipt-empty">暂无发运失败回执。确认发运被拒绝后会在此生成待续办回执。</p>
     </div>
 
     <table class="data-table">
@@ -99,6 +144,15 @@
               type="button"
               @click="viewUpstream(row)" title="查看上游工序">
               查看上游
+            </button>
+            <button
+              v-if="meta.key === 'shipment'"
+              class="link precheck-link"
+              type="button"
+              :data-testid="`precheck-${row.id}`"
+              @click="precheck(row)"
+              title="只读核对，不改变发运单状态">
+              核对
             </button>
           </td>
         </tr>
@@ -145,6 +199,13 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import { fetchTraceChain } from '@/api/pipeline-client'
+import {
+  listShipmentReceipts,
+  precheckShipment,
+  resumeShipmentReceipt,
+  withdrawShipmentReceipt,
+  type ShipmentReceipt,
+} from '@/api/shipment-client'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -175,6 +236,10 @@ const traceBatchNo = ref('')
 const traceChain = ref<any[]>([])
 const traceLoading = ref(false)
 const traceError = ref('')
+
+// 发运失败回执
+const receipts = ref<ShipmentReceipt[]>([])
+const receiptError = ref('')
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -238,6 +303,11 @@ async function runAction(action: string, row: EntryRow) {
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    if (meta.key === 'shipment') {
+      // 确认被拒会生成失败回执，无论成功失败都刷新回执面板
+      await loadReceipts()
+    }
   }
 }
 
@@ -259,16 +329,68 @@ async function viewBatchTrace(batchNo: string) {
   traceError.value = ''
   try {
     const result = await fetchTraceChain(batchNo)
-    traceChain.value = (result.chain || []).map((node: any) => ({
-      ...node,
-      frozen: false,
-      status: node.data?.status || '',
-    }))
+    // 冻结标记与原因取自后端同一份证据；原因取证失败时只标冻结、不杜撰理由
+    const frozenByKey = new Map(
+      (result.frozen_nodes || []).map((n) => [`${n.module}/${n.entry_id}`, n]),
+    )
+    traceChain.value = (result.chain || []).map((node: any) => {
+      const frozenNode = frozenByKey.get(`${node.module}/${node.entry_id}`)
+      return {
+        ...node,
+        frozen: Boolean(frozenNode),
+        reason: frozenNode?.reason ?? null,
+        reason_unavailable: frozenNode?.reason_unavailable ?? false,
+        status: node.data?.status || '',
+      }
+    })
   } catch (err: any) {
     traceError.value = err.message || '追溯链查询失败'
     traceChain.value = []
   } finally {
     traceLoading.value = false
+  }
+}
+
+async function precheck(row: EntryRow) {
+  receiptError.value = ''
+  try {
+    const result = await precheckShipment(Number(row.id))
+    errorMessage.value = result.ok ? `发运单 ${row.id} 核对通过：${result.message}` : result.message
+  } catch (err: any) {
+    errorMessage.value = err.message || '发运核对失败'
+  }
+}
+
+async function loadReceipts() {
+  receiptError.value = ''
+  try {
+    const result = await listShipmentReceipts()
+    receipts.value = result.items
+  } catch (err: any) {
+    receiptError.value = err.message || '发运失败回执读取失败'
+  }
+}
+
+async function resumeReceipt(receiptId: number) {
+  receiptError.value = ''
+  try {
+    const result = await resumeShipmentReceipt(receiptId)
+    errorMessage.value = result.message
+    await Promise.all([reload(), loadReceipts()])
+  } catch (err: any) {
+    receiptError.value = err.message || '续办核对失败'
+    await loadReceipts()
+  }
+}
+
+async function withdrawReceipt(receiptId: number) {
+  receiptError.value = ''
+  try {
+    const result = await withdrawShipmentReceipt(receiptId)
+    errorMessage.value = result.message
+    await loadReceipts()
+  } catch (err: any) {
+    receiptError.value = err.message || '撤下失败'
   }
 }
 
@@ -280,7 +402,12 @@ function viewUpstream(row: EntryRow) {
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  void reload()
+  if (meta.key === 'shipment') {
+    void loadReceipts()
+  }
+})
 </script>
 
 <style scoped>
@@ -371,5 +498,74 @@ onMounted(reload)
 .trace-link:hover, .upstream-link:hover {
   background: #27ae60;
   color: white !important;
+}
+.precheck-link {
+  color: #2980b9 !important;
+  margin-left: 6px;
+  padding: 2px 6px;
+  font-size: 11px;
+  border: 1px solid #2980b9;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.precheck-link:hover {
+  background: #2980b9;
+  color: white !important;
+}
+.node-freeze-reason {
+  margin-top: 3px;
+  font-size: 9px;
+  color: #c0392b;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.receipt-panel {
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  background: #fff8f0;
+  border-radius: 6px;
+  border-left: 3px solid #e67e22;
+}
+.receipt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.receipt-head h4 {
+  margin: 0;
+  font-size: 14px;
+  color: #2c3e50;
+}
+.receipt-table {
+  font-size: 12px;
+}
+.receipt-table th,
+.receipt-table td {
+  padding: 6px 8px;
+}
+.reject-cell {
+  max-width: 320px;
+  color: #7f8c8d;
+}
+.receipt-empty {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #7f8c8d;
+}
+.receipt-static {
+  font-size: 11px;
+  color: #95a5a6;
+}
+.danger-link {
+  color: #c0392b !important;
+  border-color: #c0392b !important;
+}
+.danger-link:hover {
+  background: #c0392b !important;
+  color: white !important;
+}
+.btn.ghost {
+  background: transparent;
 }
 </style>

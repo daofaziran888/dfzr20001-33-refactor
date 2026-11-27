@@ -92,10 +92,14 @@ class BaseModuleService:
         if entry is None:
             return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
 
-        # 冻结检查
-        if entry.get("frozen"):
-            reason = entry.get("freeze_reason", "未知")
-            return None, f"{self.ENTITY} {entry_id} 已被冻结（原因：{reason}），不允许操作"
+        # 冻结检查（状态与原因取自同一份冻结证据，文案与历史一致）
+        from app.services import freeze_guard
+        allowed, reject = freeze_guard.guard_entry(
+            self.MODULE, entry_id,
+            frozen_prefix=f"{self.ENTITY} {entry_id} 已被冻结",
+            action_tail="操作")
+        if not allowed:
+            return None, reject
 
         target = self.ACTION_RULES.get(action)
         if target is None:

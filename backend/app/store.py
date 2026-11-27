@@ -22,8 +22,18 @@ class Store:
         self._events: list[dict[str, Any]] = []
         # 幂等请求缓存：request_id -> 上次执行结果
         self._idempotency: dict[str, dict[str, Any]] = {}
-        # 冻结标记：被不合格处置关联的记录 id -> True
+        # 冻结标记：被不合格处置关联的记录键 -> 冻结原因文本
+        # 保留字典形态（既有测试会直接清理它）；冻结期次版本保存在 _freeze_meta 中
         self._frozen: dict[tuple[str, int], str] = {}
+        # 冻结取证元数据：(module, entry_id) -> {"version": 期次, "ts": 时间戳}
+        self._freeze_meta: dict[tuple[str, int], dict[str, Any]] = {}
+        # 全局冻结期次：任何一次冻结写入都会单调递增，作为同一份证据的一致性标记
+        self._freeze_generation: int = 0
+        # 冻结原因取证故障开关：打开后原因无法返回，但冻结状态仍可读（模拟原因服务故障）
+        self._freeze_reason_fault: bool = False
+        # 发运失败回执（待续办/已撤下/已确认）
+        self._shipment_receipts: dict[int, dict[str, Any]] = {}
+        self._receipt_seq: int = 0
         # 初始化建种子血缘索引
         self._build_lineage_from_seed()
 
@@ -118,21 +128,127 @@ class Store:
         self._idempotency[request_id] = dict(result)
 
     # ── 冻结 ──
+    # 所有冻结读取统一走 get_freeze_evidence：一次取出同一份「状态 + 原因 + 期次」证据，
+    # 避免状态与原因分两次读取时夹入另一期冻结写入。
 
     def freeze_entry(self, module: str, entry_id: int, reason: str) -> bool:
         row = self.find(module, entry_id)
         if row is None:
             return False
+        # 同一批的多处冻结写入可能交叠：每次写入都推进全局期次并登记该键的取证版本
+        self._freeze_generation += 1
+        self._frozen[(module, entry_id)] = reason
+        self._freeze_meta[(module, entry_id)] = {
+            "version": self._freeze_generation,
+            "ts": time.time(),
+        }
         row["frozen"] = True
         row["freeze_reason"] = reason
-        self._frozen[(module, entry_id)] = reason
         return True
 
+    def current_freeze_generation(self) -> int:
+        """返回当前全局冻结期次，用于确认一次核对期间是否有新冻结写入。"""
+        return self._freeze_generation
+
+    def get_freeze_evidence(self, module: str, entry_id: int) -> dict[str, Any]:
+        """读取一条记录的完整冻结证据（同一份证据内状态与原因必然同期）。
+
+        返回字段：
+        - frozen: 是否冻结
+        - reason: 冻结原因（含用户登记文本）；未冻结或原因取证失败时为 None
+        - reason_unavailable: 原因取证是否失败（冻结状态仍可信）
+        - version: 该记录当前冻结期次；未冻结为 0
+        """
+        key = (module, entry_id)
+        reason = self._frozen.get(key)
+        if reason is None:
+            return {
+                "frozen": False,
+                "reason": None,
+                "reason_unavailable": False,
+                "version": 0,
+            }
+        meta = self._freeze_meta.get(key, {})
+        if self._freeze_reason_fault:
+            # 模拟冻结原因未能返回：状态真实可读，原因不可得，绝不拿其他期次理由顶替
+            return {
+                "frozen": True,
+                "reason": None,
+                "reason_unavailable": True,
+                "version": int(meta.get("version", 0)),
+            }
+        return {
+            "frozen": True,
+            "reason": reason,
+            "reason_unavailable": False,
+            "version": int(meta.get("version", 0)),
+        }
+
+    def get_freeze_evidence_batch(self, keys: list[tuple[str, int]]) -> dict[tuple[str, int], dict[str, Any]]:
+        """批量读取冻结证据，键为 (module, entry_id)，各条目仍是同期自洽的快照。"""
+        return {key: self.get_freeze_evidence(key[0], key[1]) for key in keys}
+
+    def set_freeze_reason_fault(self, enabled: bool) -> None:
+        """测试/运维开关：模拟冻结原因取证通道故障或恢复。"""
+        self._freeze_reason_fault = bool(enabled)
+
+    def freeze_reason_fault_active(self) -> bool:
+        return self._freeze_reason_fault
+
+    # ── 冻结（旧兼容接口：查询结果与历史行为保持一致）──
+
     def is_frozen(self, module: str, entry_id: int) -> bool:
-        return self._frozen.get((module, entry_id)) is not None
+        return self.get_freeze_evidence(module, entry_id)["frozen"]
 
     def get_frozen_reason(self, module: str, entry_id: int) -> str | None:
-        return self._frozen.get((module, entry_id))
+        evidence = self.get_freeze_evidence(module, entry_id)
+        if evidence["reason_unavailable"]:
+            # 旧接口只给字符串；取证失败时回退到「原因暂不可用」提示而非串用其他理由
+            return "冻结原因暂不可用"
+        return evidence["reason"]
+
+    # ── 发运失败回执（续办/撤下）──
+
+    def create_shipment_receipt(self, shipment_entry_id: int, batch_no: str,
+                                reject_reason: str, generation: int) -> dict[str, Any]:
+        """登记一张发运失败回执，状态为「待续办」。"""
+        self._receipt_seq += 1
+        receipt_id = self._receipt_seq
+        shipment = self.find("shipment", shipment_entry_id)
+        receipt = {
+            "id": receipt_id,
+            "shipment_id": shipment_entry_id,
+            "batch_no": batch_no,
+            "status": "待续办",
+            "reject_reason": reject_reason,
+            "frozen_generation": generation,
+            "shipment_status_at_create": shipment.get("status", "") if shipment else "",
+            "created_ts": time.time(),
+            "updated_ts": time.time(),
+        }
+        self._shipment_receipts[receipt_id] = receipt
+        return dict(receipt)
+
+    def get_shipment_receipt(self, receipt_id: int) -> dict[str, Any] | None:
+        receipt = self._shipment_receipts.get(receipt_id)
+        return dict(receipt) if receipt else None
+
+    def list_shipment_receipts(self, shipment_entry_id: int | None = None,
+                               status: str | None = None) -> list[dict[str, Any]]:
+        receipts = list(self._shipment_receipts.values())
+        if shipment_entry_id is not None:
+            receipts = [r for r in receipts if r["shipment_id"] == shipment_entry_id]
+        if status:
+            receipts = [r for r in receipts if r["status"] == status]
+        return [dict(r) for r in receipts]
+
+    def update_shipment_receipt(self, receipt_id: int, **changes: Any) -> dict[str, Any] | None:
+        receipt = self._shipment_receipts.get(receipt_id)
+        if receipt is None:
+            return None
+        receipt.update(changes)
+        receipt["updated_ts"] = time.time()
+        return dict(receipt)
 
     # ── 重量/损耗计算辅助 ──
 

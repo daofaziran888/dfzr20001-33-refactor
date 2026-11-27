@@ -97,10 +97,14 @@ class Pipeline:
         if current_entry.get("status") != "已确认":
             return None, f"{PROCESS_NAMES.get(current_module, current_module)}记录 {current_entry_id} 状态为「{current_entry.get('status')}」，须先确认再推进"
 
-        # 冻结检查
-        if store.is_frozen(current_module, current_entry_id):
-            reason = store.get_frozen_reason(current_module, current_entry_id)
-            return None, f"记录 {current_entry_id} 已被冻结（原因：{reason}），不允许推进"
+        # 冻结检查（状态与原因取自同一份冻结证据）
+        from app.services import freeze_guard
+        ok, reject_msg = freeze_guard.guard_entry(
+            current_module, current_entry_id,
+            frozen_prefix=f"记录 {current_entry_id} 已被冻结",
+            action_tail="推进")
+        if not ok:
+            return None, reject_msg
 
         # 门禁检查
         gate_ok, gate_msg = self.check_gate(batch_no)
@@ -302,11 +306,11 @@ class Pipeline:
                 w["产出重量"] = data.get("产出重量", "")
             weight_chain.append(w)
 
-        # 冻结检查
-        frozen_count = 0
-        for node in ordered:
-            if store.is_frozen(node["module"], node["entry_id"]):
-                frozen_count += 1
+        # 冻结检查：状态与原因取自同一份证据；旧字段 frozen_count 含义不变
+        from app.services import freeze_guard
+        freeze_view = freeze_guard.trace_freeze_view(
+            [{"module": node["module"], "entry_id": node["entry_id"]} for node in ordered])
+        frozen_count = freeze_view["frozen_count"]
 
         return {
             "batch_no": batch_no,
@@ -316,6 +320,7 @@ class Pipeline:
             "expected_length": len(ordered),
             "complete": len(ordered) >= 1,
             "frozen_count": frozen_count,
+            "frozen_nodes": freeze_view["frozen_nodes"],
             "events": store.get_events(),
         }
 
